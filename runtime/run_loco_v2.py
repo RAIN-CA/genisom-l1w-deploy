@@ -18,10 +18,16 @@ does I/O + state machine only; all observation/action math lives in loco_runtime
     sudo python3 runtime/run_loco_v2.py --live --wheel_test --policy ... --profile stage1
 
 Keys (r3, operator-specified WASD layout; stand-up / enter-policy moved to number keys so steering
-can't accidentally switch state):
-    1 stand up    2 enter policy    SPACE e-stop (back to damping)    c zero the command    r save dump now
+can't accidentally switch state; r22: no key and no signal stops the program from a standing robot):
+    1 stand up (from DAMPING)    2 enter policy (from HOLD)    SPACE e-stop (any state -> DAMPING, lie down)
+    x exit — ONLY from DAMPING (keeps damping until the legs are still, then restores the factory stack);
+      x or Ctrl-C from STAND / HOLD / POLICY = SPACE (damping first), press x again once it lies still
+    c zero the command    r save dump now
     hold w/s forward/backward  a/d strafe left/right  q/e turn left/right
     (release for <=0.6 s auto-zeros -> stand in place; --step_keys switches to stepped increments)
+    Ctrl-C = x (three Ctrl-C in one run force the exit path — still the damped lie-down wait);
+    SIGTERM / SIGHUP (kill, terminal closed, SSH dropped) = exit path at once; Ctrl-Z / SIGQUIT are disarmed
+    (a suspended or killed process stops the 500 Hz refresh and the robot falls free)
 
 Structure (contract §5/§6):
     sender thread 500 Hz: writes the current 16 joint targets to spline_shm + CONSUMER_CONTROL + leg.flags=1
@@ -33,6 +39,8 @@ Structure (contract §5/§6):
     e-stops: SPACE in any state returns to DAMPING; tip-over (projG_z > -0.5, i.e. ~60° tilt — stricter than
              the contract's |r/p|>1.6), torque (live), suspected IMU stream stall, and policy targets older
              than 100 ms (sender watchdog) all drop to damping automatically
+    exit:    only from DAMPING (r22); the sender keeps refreshing the damping until every leg joint is still
+             (r20), then stops, then `robot-launch start motion_control`
 
 Deliberate differences from v1 (these v1 behaviors are FORBIDDEN here — see ledger/audit):
     legs kp20/kd0.7 (v1 30/0.6); no gravity-sag precompensation (v1 SAG_*); no target blending (closed loop
@@ -108,13 +116,52 @@ is this slew; the training side is closed on this topic.) Mechanism: the operato
 applied cmd are separated; the applied value slides toward the target under an acceleration limit
 (default vx/vy 2.0 m/s², wz 4.0 rad/s²; a 1.0 m/s brake takes 0.5 s). Tune with --cmd_slew (0=off=old step).
 
-On-robot --check pre-registered gates (C1-C8; all must PASS; C8 is skipped with a notice when the
+r20 (2026-11-13, damping review, ledger §7.9/§7.11): **stronger damping and an exit that waits for the
+lie-down.** ① DAMPING / watchdog / fault e-stops now use kd 5.0 on the legs (r1-r19: 3.0 = the v1 value =
+the vendor's L1 example; the L1-W is 1.35x heavier plus the nav kit, so kd 3 let it drop in ~0.5-1 s —
+kd 5 roughly halves the joint speeds). --damp_kd overrides (≤ 8). Under stage1 the wheels get the same kd
+(5.0 = the stage1 brake, so an e-stop no longer loosens the wheel brake); under stage2 the wheels keep the
+r19 value 3.0 unchanged (§7.9: a rolling stage2 e-stop needs a ramp or near-free wheels, not a kd number —
+pending, stage2 is forbidden anyway until gate #10). ② `x` / Ctrl-C used to set the main stop event, which
+ALSO ended the 500 Hz sender at once; the spline daemon drops the motor command ~10 ms after the refresh
+stops, so an exit from standing released the robot un-damped (the 0.3 s sleep in `finally` refreshed
+nothing). The sender now has its own stop event and keeps refreshing the damping until every leg joint is
+slow (|qd| < 0.2 rad/s for 0.5 s) or 4 s have passed (the vendor example damps for 3 s), then stops, then
+the factory stack is restored. Operating habit unchanged: SPACE, let it lie down, then x.
+
+r21 (2026-11-16, operator: "the robot still drops too fast at kd 5, raise the damping to 8~10"): **leg damping
+kd 9.0** (DAMP_KD; --damp_kd range 3~12, a note above 10). Under damping the descent speed is gravity torque
+over kd, so kd 9 is ~1.8x slower than r20's 5 (predicted knee 0.4~0.7 rad/s, lie-down ~2~3 s); an e-stop while
+a leg moves at 3 rad/s now asks ~27 N·m = the motor's continuous rating (peak 48, driver self-limits), i.e.
+a firmer catch — the banner states it. The stage1 wheel damping stays at the brake value 5.0 (r20 tied it
+to the leg kd; WHEEL_KD_BRAKE now) and stage2 wheels keep 3.0. The exit wait grows to 6 s max (was 4) so a
+slower lie-down still completes under damping before mc_ctrl is restored. Everything else unchanged. The
+right fix for the VOLUNTARY lie-down (SPACE) is a controlled descent trajectory with kp, the stand-up in
+reverse — planned with the stand-up rework (SLAM ledger / v2 ledger §7.12), damping stays the fault path.
+
+r22 (2026-12-07, operator: forgot the keys, stopped the program from a standing robot and it hit the floor instead
+of being forced into damping): **there is no direct stop any more — every way out goes through DAMPING.**
+① `x` and Ctrl-C in STAND / HOLD / POLICY no longer end the program: they are the e-stop (damping, as SPACE) and
+print "press x again once it lies still"; only from DAMPING do `x` / Ctrl-C exit — and that exit still keeps the
+500 Hz damping refresh until every leg joint is still (r20) before `robot-launch start motion_control`.
+② Ctrl-C is handled by the control loop exactly like `x` (the SIGINT handler only counts); a third Ctrl-C within
+one run forces the exit path for a hung loop — the same damped lie-down wait, never a free fall. Ctrl-C at the
+"Type YES" prompt cancels (the factory stack is not touched). ③ SIGTERM / SIGHUP (kill, terminal closed, SSH
+dropped — nobody at the keys) take the exit path at once; SIGQUIT (Ctrl-\\) is mapped to the same path and
+SIGTSTP (Ctrl-Z) is ignored, because a suspended or killed process stops the refresh and the robot falls free
+~10 ms later. ④ C10 checks the rule (`exit_action`). The r19 package on the dog (pushed 2026-11-13) has none of
+r20–r22: `x` / Ctrl-C from standing stopped the refresh at once and the robot fell un-damped — push before the
+next live session; r20–r22 have only run against the fake robot (test/), not on hardware.
+
+On-robot --check pre-registered gates (C1-C10; all must PASS; C8 is skipped with a notice when the
 trajectory file is absent):
     C1 raw<->urdf round trip (random + q_default)      C2 200 ideal standing steps: finite, ABAD<=0.4398, knees within hard limits
     C3 wheel dispatch per profile (stage1 brake / stage2 velocity)    C4 leg dispatch kp20/kd0.7 and limit clamp effective
     C5 344-byte cmd buffer field-by-field round trip + flags/CF       C6 STAND interpolation <=0.05 rad per tick, endpoint = q_default
     C7 dump.npy shape (N,586) with [0:570]=obs [570:586]=act (probe section-E compatible)
     C8 stand-up replay trajectory usable: duration 5~30 s, final frame within 0.3 of q_default, peak speed <6 rad/s, inside limits throughout
+    C9 damping dispatch (r21): legs kd = DAMP_KD (9.0), kp 0; wheels kd 5.0 (brake) under stage1 / 3.0 under stage2; 3 ≤ DAMP_KD ≤ 12
+    C10 exit rule (r22): x / Ctrl-C exit only from DAMPING; STAND / HOLD / POLICY damp first
 """
 from __future__ import annotations
 
@@ -144,7 +191,14 @@ POLICY_HZ, SEND_HZ = 50.0, 500.0
 STAND_KP, STAND_KD = 60.0, 5.0        # contract §6: high-gain PD for STAND
 STANDUP_SEC        = 2.0
 STAND_STEP_MAX     = 0.05             # contract §6: homing moves <=0.05 rad per tick
-DAMP_KD            = 3.0              # v1 field value
+DAMP_KD            = 9.0              # r21: leg damping (DAMPING / watchdog / fault e-stops); r20 5.0, r1-r19 and v1 3.0 (the vendor L1 example)
+DAMP_KD_WHEEL_S2   = 3.0              # r20: stage2 wheels in DAMPING keep the r19 value (ledger §7.9 (b) pending)
+DAMP_KD_MIN, DAMP_KD_MAX = 3.0, 12.0  # --damp_kd range (r21: above 10 the e-stop catch of a joint at 3 rad/s exceeds the 28 N·m continuous rating: note)
+DAMP_KD_NOTE_ABOVE = 10.0
+EXIT_SETTLE_QD     = 0.2              # r20 exit: keep refreshing the damping until every leg |qd| < this (rad/s) ...
+EXIT_SETTLE_HOLD_S = 0.5              # ... for this long (the lie-down is over) ...
+EXIT_SETTLE_MAX_S  = 6.0              # ... or at most this long (r21: 6 s, the kd-9 lie-down is slower; vendor example 3 s at kd 3), then restore mc_ctrl
+CTRLC_FORCE_N      = 3                # r22: Ctrl-C = x (damping first, exit only from DAMPING); this many in one run force the exit path (same damped wait)
 TORQUE_TRIP        = 27.0             # obsolete (r17 instant-hysteresis line); r18 uses TAU_OVERLOAD/TAU_IMPACT
 FALL_GRAV_Z        = -0.5             # projG_z above this = tip-over (~60°, stricter than the contract's 1.6 rad)
 WATCHDOG_MS        = 100.0            # stale policy targets -> sender drops gains to damping (contract #11: keep refreshing)
@@ -414,6 +468,50 @@ def wheel_profile(profile, a=None):
     return v, WHEEL_KD_ROLL
 
 
+def damping_kd16(damp_kd, profile):
+    """r20/r21: kd of the 16 joints in DAMPING (manual / fault e-stops, sender watchdog, exit). Legs: damp_kd. Wheels:
+    WHEEL_KD_BRAKE (5.0) under stage1 (the brake value, so an e-stop neither loosens nor tightens the wheel brake —
+    r21 decoupled it from the leg kd), DAMP_KD_WHEEL_S2 under stage2 (the r19 value; §7.9 (b) — a rolling stage2
+    e-stop needs a wheel ramp or near-free wheels, still pending)."""
+    kd = np.full(16, float(damp_kd), np.float32)
+    for w in WHEEL_SDK_INDICES:
+        kd[w] = WHEEL_KD_BRAKE if profile == "stage1" else DAMP_KD_WHEEL_S2
+    return kd
+
+
+def exit_action(state):
+    """r22: what `x` / Ctrl-C does in a given state — "exit" only from DAMPING, "damp" (= SPACE, damping first)
+    from STAND / HOLD / POLICY. There is no direct stop from a standing robot: the r19 exit stopped the 500 Hz
+    refresh at once and the robot fell un-damped (C10 checks this rule)."""
+    return "exit" if state == "damping" else "damp"
+
+
+def wait_settled(shm, qd_tol=EXIT_SETTLE_QD, hold_s=EXIT_SETTLE_HOLD_S, max_s=EXIT_SETTLE_MAX_S):
+    """r20 exit: poll the joint state while the 500 Hz sender keeps refreshing the damping; return
+    (settled, seconds, worst leg |qd| at the end) once every leg joint has stayed below qd_tol for hold_s, or
+    after max_s. The spline daemon drops the motor command ~10 ms after the refresh stops, so the sender must
+    outlive the lie-down, not the other way round. Never raises."""
+    t0 = time.monotonic()
+    t_slow, worst = None, float("inf")
+    legs = [k for k in range(16) if k not in WHEEL_SDK_INDICES]
+    while True:
+        try:
+            _, qd, _ = shm.read_joints()
+            worst = max(abs(float(qd[k])) for k in legs)
+        except Exception:
+            return False, time.monotonic() - t0, worst
+        now = time.monotonic()
+        if worst < qd_tol:
+            t_slow = t_slow if t_slow is not None else now
+            if now - t_slow >= hold_s:
+                return True, now - t0, worst
+        else:
+            t_slow = None
+        if now - t0 >= max_s:
+            return False, now - t0, worst
+        time.sleep(0.02)
+
+
 def _robot_launch_bin():
     return "/usr/local/bin/robot-launch" if os.path.exists("/usr/local/bin/robot-launch") else "robot-launch"
 
@@ -577,6 +675,20 @@ def check_mode(policy_path, profile, standup_traj=STANDUP_TRAJ_DEFAULT):
            and vmax < 6.0 and inlim,
            "duration %.1fs end err %.3f peak speed %.1f rad/s inside limits %s" % (st_t[-1], end_err, vmax, inlim))
 
+    # C9 (r20) damping dispatch per profile
+    kd9 = damping_kd16(DAMP_KD, profile)
+    legs9 = [float(kd9[k]) for k in range(16) if k not in WHEEL_SDK_INDICES]
+    wheels9 = [float(kd9[w]) for w in WHEEL_SDK_INDICES]
+    want_w = WHEEL_KD_BRAKE if profile == "stage1" else DAMP_KD_WHEEL_S2
+    ck("C9 damping kd: legs %.1f, wheels %.1f (%s), %.0f<=DAMP_KD<=%.0f" % (DAMP_KD, want_w, profile, DAMP_KD_MIN, DAMP_KD_MAX),
+       all(abs(k - DAMP_KD) < 1e-6 for k in legs9) and all(abs(k - want_w) < 1e-6 for k in wheels9)
+       and DAMP_KD_MIN <= DAMP_KD <= DAMP_KD_MAX and (profile == "stage1" or DAMP_KD_WHEEL_S2 <= 3.0))
+
+    # C10 (r22) exit rule: x / Ctrl-C exit only from DAMPING; every other state damps first (no direct stop)
+    ck("C10 exit rule: x/Ctrl-C exit only from DAMPING, STAND/HOLD/POLICY damp first (Ctrl-C x%d forces the damped exit path)" % CTRLC_FORCE_N,
+       exit_action("damping") == "exit" and all(exit_action(s) == "damp" for s in ("stand", "hold", "policy"))
+       and CTRLC_FORCE_N >= 3)
+
     print("[check]", "ALL PASS — dry-run/--live may proceed" if bad == 0 else "%d FAILED — do not go on the robot" % bad)
     return 1 if bad else 0
 
@@ -593,6 +705,13 @@ def run(args):
         print("  [warn] stand_kp=%.0f is high; the stand-up may get stiff/oscillatory — raise it gradually" % stand_kp)
     tau_overload = args.tau_overload if args.tau_overload > 0 else TAU_OVERLOAD      # r18 motor-protection threshold
     tau_impact = max(args.tau_impact if args.tau_impact > 0 else TAU_IMPACT, tau_overload + 2.0)
+    damp_kd = args.damp_kd if args.damp_kd > 0 else DAMP_KD                          # r20 damping gain
+    if not DAMP_KD_MIN <= damp_kd <= DAMP_KD_MAX:
+        print("[run] FAIL: --damp_kd %.1f outside %.0f~%.0f (3 = vendor L1 example / r19; 5 = r20; 9 = r21 default)" % (damp_kd, DAMP_KD_MIN, DAMP_KD_MAX))
+        return 1
+    if damp_kd > DAMP_KD_NOTE_ABOVE:
+        print("  [warn] damp_kd %.1f: an e-stop while a joint moves at 3 rad/s asks for %.0f N·m (motor 28 continuous / 48 peak, driver self-limits) — a hard catch" % (damp_kd, damp_kd * 3.0))
+    kd_damp16 = damping_kd16(damp_kd, args.profile)
     st_t = st_q = None                                      # r15: factory stand-up replay (optional)
     if not args.no_standup_replay:
         st = load_standup_traj(args.standup_traj, args.traj_speed)
@@ -603,18 +722,21 @@ def run(args):
 
     lock = threading.Lock()
     tgt = {"p": np.zeros(16, np.float32), "v": np.zeros(16, np.float32),
-           "kp": np.zeros(16, np.float32), "kd": np.full(16, DAMP_KD, np.float32),
+           "kp": np.zeros(16, np.float32), "kd": kd_damp16.copy(),
            "p_prev": np.zeros(16, np.float32), "smooth": False,   # r16: 500 Hz linear smoothing during STAND
            "stamp": time.monotonic()}
-    stop = threading.Event()
+    stop = threading.Event()            # ends the 50 Hz main loop: x / Ctrl-C from DAMPING only (r22), SIGTERM/SIGHUP/SIGQUIT, --max_s
+    sender_stop = threading.Event()     # r20: ends the 500 Hz sender — set only AFTER the exit lie-down has settled
     sender_n = [0]
+    exit_req = [0]                      # r22: SIGINT counter; the control loop handles every Ctrl-C exactly like an `x` key
 
     def sender():
         """Re-sends the last targets at 500 Hz (contract #11: keep refreshing even if the policy thread
-        stalls; the watchdog only drops the gains, never the refresh)."""
+        stalls; the watchdog only drops the gains, never the refresh). r20: runs until sender_stop, i.e.
+        through the exit lie-down (the spline daemon drops the command ~10 ms after the refresh stops)."""
         per = 1.0 / SEND_HZ
         nxt = time.monotonic()
-        while not stop.is_set():
+        while not sender_stop.is_set():
             with lock:
                 age = time.monotonic() - tgt["stamp"]
                 if tgt["smooth"]:
@@ -628,7 +750,7 @@ def run(args):
                 if age * 1000.0 > WATCHDOG_MS and float(tgt["kp"].max()) > 0.1:
                     print("\n⚠ watchdog: targets %.0f ms stale -> damping" % (age * 1000.0))
                     tgt["kp"][:] = 0.0
-                    tgt["kd"][:] = DAMP_KD
+                    tgt["kd"][:] = kd_damp16
                     tgt["v"][:] = 0.0
                     tgt["smooth"] = False
             shm.push_cmd(buf)
@@ -670,7 +792,7 @@ def run(args):
             tgt["p_prev"][:] = q_raw
             tgt["v"][:] = 0.0
             tgt["kp"][:] = 0.0
-            tgt["kd"][:] = DAMP_KD
+            tgt["kd"][:] = kd_damp16
             tgt["smooth"] = False
             tgt["stamp"] = time.monotonic()
         if why:
@@ -682,11 +804,23 @@ def run(args):
     th = None                      # the sender thread starts only once we are the sole writer (factory stopped)
     factory_managed = [False]
 
-    def sig(_s, _f):
+    def sig_int(_s, _f):
+        """r22: Ctrl-C is an `x` key press (damping first; exit only from DAMPING), handled by the control
+        loop. CTRLC_FORCE_N of them in one run force the exit path (for a hung loop) — the same damped
+        lie-down wait in `finally`, never a free fall."""
+        exit_req[0] += 1
+        if exit_req[0] >= CTRLC_FORCE_N:
+            stop.set()
+
+    def sig_quit(_s, _f):
+        """SIGTERM / SIGHUP / SIGQUIT: nobody at the keys any more (kill, terminal closed, SSH dropped) ->
+        exit path at once: damping, wait for the lie-down, restore the factory stack."""
         stop.set()
-    signal.signal(signal.SIGINT, sig)
-    signal.signal(signal.SIGTERM, sig)
-    signal.signal(signal.SIGHUP, sig)
+    signal.signal(signal.SIGINT, sig_int)
+    signal.signal(signal.SIGTERM, sig_quit)
+    signal.signal(signal.SIGHUP, sig_quit)
+    signal.signal(signal.SIGQUIT, sig_quit)                # Ctrl-\ would core-dump the process = refresh stops = free fall
+    signal.signal(signal.SIGTSTP, signal.SIG_IGN)          # Ctrl-Z would suspend the sender = free fall (r22)
 
     wv0, wkd0 = wheel_profile(args.profile)             # static wheel profile: STAND/HOLD also dispatch it, so the
     print("\n" + "=" * 62)                              # stage1 brake acts BEFORE policy entry — pushing a wheel by hand must feel viscous (contract §4.1)
@@ -703,6 +837,9 @@ def run(args):
         if st_t is not None else "straight ramp %.1fs (no trajectory)" % STANDUP_SEC))
     print("  torque e-stop  motor protection (r18): instant>%.0f=impact stop | one joint |tau|>%.0f for 600 ms=overload (normal walking/standing passes)"
           % (tau_impact, tau_overload))
+    print("  damping  legs kd %.1f (e-stop catch at 3 rad/s ≈ %.0f N·m; motor 28 cont.), wheels kd %.1f (SPACE / faults / watchdog%s); exit keeps damping until the legs are still (|qd|<%.1f for %.1fs, max %.0fs), then restores mc_ctrl"
+          % (damp_kd, damp_kd * 3.0, float(kd_damp16[WHEEL_SDK_INDICES[0]]),
+             "" if args.profile == "stage1" else "; stage2 wheels at the r19 value — §7.9 (b) pending", EXIT_SETTLE_QD, EXIT_SETTLE_HOLD_S, EXIT_SETTLE_MAX_S))
     print("  cmd slew %s" % ("vx/vy %.1f m/s² wz %.1f rad/s² (1 m/s brakes in %.2fs; r19 anti nose-dive)" % (
         args.cmd_slew, args.cmd_slew * CMD_SLEW_WZ / CMD_SLEW_XY, 1.0 / args.cmd_slew)
         if args.cmd_slew > 0 else "OFF (step commands — hard braking at speed WILL pitch forward; debug only)"))
@@ -710,10 +847,10 @@ def run(args):
     if args.live:
         mgmt = not args.no_factory_mgmt
         print("⚠ LIVE. %sthe robot is hoisted and the e-stop is within reach. Type YES and Enter to continue: " % (
-            "this tool will stop the factory mc_ctrl automatically and restore it on exit (x/Ctrl-C); confirm " if mgmt
+            "this tool will stop the factory mc_ctrl automatically and restore it on exit (x from DAMPING / Ctrl-C); confirm " if mgmt
             else "confirm mc_ctrl is stopped and "), end="", flush=True)
-        if sys.stdin.readline().strip() != "YES":
-            print("cancelled")
+        if sys.stdin.readline().strip() != "YES" or exit_req[0] > 0:
+            print("cancelled" + (" (Ctrl-C)" if exit_req[0] > 0 else ""))
             keys.restore()
             return 0
         if mgmt:
@@ -725,7 +862,9 @@ def run(args):
             factory_managed[0] = True
     th = threading.Thread(target=sender, daemon=True)      # sole writer confirmed; start the 500 Hz sender
     th.start()
-    print("keys: 1=stand up  2=enter policy  SPACE=e-stop (damping)  x=exit & restore factory  c=zero cmd  r=save dump")
+    print("keys: 1=stand up  2=enter policy  SPACE=e-stop (damping, lie down)  c=zero cmd  r=save dump")
+    print("      x=exit ONLY from DAMPING (waits for the legs to be still, then restores the factory stack);")
+    print("      x or Ctrl-C while standing/walking = SPACE (damping first, no exit) — press x again once it lies still (r22)")
     print("      %s w/s fwd/back a/d strafe q/e turn%s\n" % (
         "hold" if not args.step_keys else "step",
         "  magnitudes %.2f/%.2f/%.2f, release<=0.6s zeros" % (HOLD_VX, HOLD_VY, HOLD_WZ) if not args.step_keys
@@ -750,6 +889,7 @@ def run(args):
                 "grav": [round(float(x), 3) for x in grav_],
                 "cmd": [round(float(x), 2) for x in cmd_]}
     stats = {"ms": 0.0, "max_ms": 0.0, "n": 0, "late": 0, "clip": 0}
+    exit_seen = 0                                           # r22: Ctrl-C presses already handled as `x`
     last_print, last_key_t = time.monotonic(), 0.0
     last_ts, last_gyro, stale = -1, None, 0
     per = 1.0 / POLICY_HZ
@@ -782,12 +922,21 @@ def run(args):
                 rec.save_now("estop", note=note)
 
             k = keys.get()
+            if exit_req[0] != exit_seen:                    # r22: Ctrl-C is handled here, exactly like the x key
+                exit_seen = exit_req[0]
+                k = "x"
             if k:
                 if k == " ":
                     state = to_damping("manual e-stop")
                 elif k == "x":
-                    state = to_damping("exit")
-                    stop.set()                              # leave the main loop -> finally restores the factory stack
+                    # r22: no direct stop. Only DAMPING may exit (finally: damping refresh until the legs are
+                    # still, then the factory stack); any other state damps first, as SPACE.
+                    if exit_action(state) == "exit":
+                        print("\nx: exit — damping stays refreshed until the legs are still, then the factory stack is restored")
+                        stop.set()
+                    else:
+                        state = to_damping("x / Ctrl-C in %s -> damping first, NOT exiting (r22: no direct stop from a standing robot);"
+                                           " press x again once it lies still" % state.upper())
                 elif k == "1" and state == "damping":
                     legs_now, _ = sdk_to_policy(q_urdf.tolist())
                     stand_q0[:] = legs_now
@@ -980,9 +1129,18 @@ def run(args):
             else:
                 nxt = time.monotonic()
     finally:
+        # Every way out lands here: x / Ctrl-C from DAMPING, SIGTERM/SIGHUP/SIGQUIT, --max_s, CTRLC_FORCE_N Ctrl-C,
+        # an exception. r22: none of them can skip the damped lie-down below.
         to_damping("exit")
-        time.sleep(0.3)
         stop.set()
+        if th is not None and args.live:
+            # r20: the sender is still refreshing the damping; wait for the lie-down before handing over
+            print("\nexit: damping, waiting for the legs to come to rest (max %.0fs)…" % EXIT_SETTLE_MAX_S, flush=True)
+            settled, t_s, worst = wait_settled(shm)
+            print("  %s after %.1fs (worst leg |qd| %.2f rad/s)" % ("settled" if settled else "NOT settled — handing over anyway", t_s, worst))
+        else:
+            time.sleep(0.3)
+        sender_stop.set()
         if th is not None:
             th.join(timeout=1.0)
         rec.flush()
@@ -1615,7 +1773,7 @@ def main():
     ap.add_argument("--policy", default="", help="policy/*.onnx (use ONNX on the dog; .ts.pt needs torch)")
     ap.add_argument("--profile", default="stage1", choices=("stage1", "stage2"))
     ap.add_argument("--live", action="store_true", help="actually write cmd (mc_ctrl must be stopped first)")
-    ap.add_argument("--check", action="store_true", help="on-robot software gates C1-C8, no shared-memory access")
+    ap.add_argument("--check", action="store_true", help="on-robot software gates C1-C10, no shared-memory access")
     ap.add_argument("--jog", action="store_true", help="gate #7: per-joint jog (hoisted)")
     ap.add_argument("--wheel_test", action="store_true", help="gate #10: per-wheel raw spin-direction mapping (hoisted)")
     ap.add_argument("--inspect", action="store_true", help="interactive per-motor verification (hoisted, small active moves): a/d select, SPACE run")
@@ -1626,7 +1784,7 @@ def main():
     ap.add_argument("--damp", action="store_true", help="with --probe: this tool writes kp=0/kd=2 pure damping (mc_ctrl must be stopped); smooth pushing, no gear grinding")
     ap.add_argument("--step_keys", action="store_true", help="stepped steering keys instead of hold-to-move")
     ap.add_argument("--dump_dir", default="logs", help="recording output directory (default ./logs)")
-    ap.add_argument("--max_s", type=float, default=0.0, help="auto-exit after this many seconds (for shakedowns; 0=unlimited)")
+    ap.add_argument("--max_s", type=float, default=0.0, help="auto-exit after this many seconds (for shakedowns; 0=unlimited; the exit is the damped lie-down path)")
     ap.add_argument("--force_profile", action="store_true", help="skip the policy-filename vs profile consistency check")
     ap.add_argument("--stand_kp", type=float, default=0.0, help="override the stand-up/HOLD leg kp (default 60; rear-heavy ground stand-ups may try 90/120)")
     ap.add_argument("--stand_kd", type=float, default=0.0, help="override the stand-up/HOLD leg kd (default 5)")
@@ -1641,6 +1799,9 @@ def main():
                     help="instant impact e-stop threshold (default 40; motor rating 28 continuous / 48 peak, driver self-limits)")
     ap.add_argument("--cmd_slew", type=float, default=CMD_SLEW_XY,
                     help="command slew: vx/vy acceleration limit in m/s² (wz scales 2x; default 2.0, a 1 m/s brake takes 0.5 s; 0=off)")
+    ap.add_argument("--damp_kd", type=float, default=0.0,
+                    help="leg damping kd in DAMPING / e-stops / watchdog / exit: default %.1f (r21; r20 5.0, r19 3.0), range %.0f~%.0f; stage1 wheels stay at the brake value 5.0"
+                         % (DAMP_KD, DAMP_KD_MIN, DAMP_KD_MAX))
     ap.add_argument("--no_factory_mgmt", action="store_true", help="--live does not auto stop/start factory motion_control (stop mc_ctrl yourself)")
     args = ap.parse_args()
 
